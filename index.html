@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Buquê de Lírios</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+  :root{ --bg:#04050c; box-sizing:border-box; }
+  html,body{height:100%;margin:0;overflow:hidden;background:var(--bg);touch-action:none;-webkit-tap-highlight-color:transparent;}
+  body{background:radial-gradient(ellipse at 50% 40%,rgba(255,120,180,.10),transparent 60%),
+       radial-gradient(ellipse at 20% 80%,rgba(120,100,255,.07),transparent 50%),var(--bg);}
+  canvas,#aura{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;}
+  #main,#g1,#g2,#aura{mix-blend-mode:screen;}
+  #g1{filter:blur(7px);opacity:.55;} #g2{filter:blur(22px);opacity:.5;}
+  #nome{position:fixed;left:0;right:0;bottom:calc(6vh + env(safe-area-inset-bottom,0px));text-align:center;
+    font:300 clamp(26px,6vw,60px)/1.2 'Helvetica Neue',Arial,sans-serif;letter-spacing:.08em;opacity:0;pointer-events:none;}
+  #dica{position:fixed;left:0;right:0;bottom:calc(1.5vh + env(safe-area-inset-bottom,0px));text-align:center;color:#969bb0;
+    font:12px/1.4 Arial,sans-serif;pointer-events:none;transition:opacity 2s;}
+</style>
+</head>
+<body>
+<canvas id="stars"></canvas><div id="aura"></div>
+<canvas id="g2"></canvas><canvas id="g1"></canvas><canvas id="main"></canvas><canvas id="fx"></canvas>
+<div id="nome"></div><div id="dica">toque: onda de choque  •  mova o dedo/mouse: afasta as estrelas  •  espaço ou toque duplo: troca a cor do rosa  •  R: nova explosão</div>
+<script>
+/* =====================================================================
+   ✏️  CONFIGURAÇÕES  (edite aqui)
+   ===================================================================== */
+const CFG={
+  NOME:"Larga de ser chata Ana Flávia",     // texto embaixo do buquê ("" = sem texto)
+  PARTICULAS:32000,          // mais = flores mais definidas (no celular usa menos automaticamente)
+  POEIRA:1800,               // partículas da nebulosa em órbita
+  MAX_ALTURA:1080,            // resolução interna máxima (menor = mais leve)
+  RASTRO_CAOS:38, RASTRO_FLOR:130, LIMPEZA:2,
+  BRILHO_CAOS:1.2, BRILHO_FLOR:2.0,
+  T_EXPLOSAO:1.6, T_ORGANIZAR:5.0, T_FLOR:22, T_DISSOLVER:2.2,
+  CICLO_PALETAS:false
+};
+/* O BUQUÊ — x, y (em alturas de tela; 0,0 = centro), R = tamanho, tilt = inclinação (rad), tipo:
+   'white' lírio branco · 'pink' lírio rosa · 'deep' rosa mais forte */
+const FLOWERS=[
+  [ 0.00,-0.13,0.170, 0.00,'white'],[-0.25,-0.03,0.150,-0.35,'pink'],[ 0.26,-0.05,0.150, 0.40,'deep'],
+  [-0.11, 0.11,0.130,-0.15,'white'],[ 0.14, 0.12,0.130, 0.20,'pink'],[-0.35, 0.15,0.100,-0.70,'deep'],
+  [ 0.36, 0.14,0.100, 0.70,'white'],
+  [-0.19,-0.23,0.095,-0.30,'deep'],[ 0.20,-0.22,0.095, 0.30,'pink']];   // ← os 2 lírios extras
+/* folhas: x, y, lado, comprimento, largura, ângulo (graus) */
+const LEAVES=[[-0.05,0.27,-1,0.27,0.030,48],[0.05,0.27,1,0.27,0.030,48],[-0.10,0.30,-1,0.22,0.026,28],
+              [0.10,0.30,1,0.22,0.026,28],[-0.02,0.24,-1,0.20,0.022,75],[0.02,0.24,1,0.20,0.022,75]];
+const BASE_Y=0.45;
+const WHITE=[[255,250,232],[255,255,255],[243,246,255],[222,228,250]],ANTHER=[255,176,64],RIBBON=[255,205,226];
+const PALETAS=[ [[255,240,246],[255,190,216],[244,128,176],[205,70,150]],     // rosa
+                [[232,244,255],[120,190,255],[55,115,245],[160,75,235]],      // azul / roxo
+                [[246,228,255],[200,140,255],[150,95,250],[90,75,230]],       // violeta
+                [[255,250,225],[255,207,80],[248,160,20],[205,105,15]] ];     // dourado
+const FOLIAGE=[[95,230,170],[45,175,125],[25,120,105]];
+
+/* ---------- utilidades ---------- */
+const clamp=(v,a=0,b=1)=>Math.min(b,Math.max(a,v));
+const smooth=x=>{x=clamp(x);return x*x*(3-2*x)};
+const easeOut=x=>{x=clamp(x);return 1-(1-x)*(1-x)};
+const rand=()=>Math.random(),uni=(a,b)=>a+(b-a)*rand();
+const randn=()=>Math.sqrt(-2*Math.log(rand()+1e-12))*Math.cos(2*Math.PI*rand());
+function grad(st,g,o){const s=st.length-1,p=clamp(g)*s,i0=Math.min(Math.floor(p),s-1),f=p-i0,a=st[i0],b=st[i0+1];
+  o[0]=a[0]+(b[0]-a[0])*f;o[1]=a[1]+(b[1]-a[1])*f;o[2]=a[2]+(b[2]-a[2])*f;}
+
+/* ---------- paleta (cor das flores rosas, brilho e nebulosa) ---------- */
+const pal={idx:0,next:1,mix:0,trans:false,timer:0,stops:PALETAS[0].map(c=>c.slice()),dirty:true};
+function nextPal(){if(pal.trans)pal.idx=pal.next;pal.next=(pal.idx+1)%PALETAS.length;pal.trans=true;pal.mix=0;}
+function updPal(dt){
+  pal.timer+=dt;
+  if(CFG.CICLO_PALETAS&&!pal.trans&&pal.timer>9){pal.next=(pal.idx+1)%PALETAS.length;pal.trans=true;pal.mix=0;}
+  if(pal.trans){pal.mix+=dt/3;if(pal.mix>=1){pal.idx=pal.next;pal.trans=false;pal.mix=0;pal.timer=0;}}
+  const m=pal.trans?smooth(pal.mix):0,A=PALETAS[pal.idx],B=PALETAS[pal.next];
+  for(let i=0;i<4;i++)for(let k=0;k<3;k++)pal.stops[i][k]=A[i][k]*(1-m)+B[i][k]*m;
+  pal.dirty=pal.trans||pal.dirty;
+}
+
+/* ---------- embrulho de papel kraft (edite as cores / o tamanho aqui) ---------- */
+const KRAFT=[[132,88,50],[186,136,82],[222,176,118],[246,214,160]];
+const WRAP={tip:.47,top:.23,hwTop:.27,hwTip:.02};   // ponta, altura da borda, largura em cima/embaixo
+const hwAt=y=>{const u=clamp((WRAP.tip-y)/(WRAP.tip-WRAP.top));return WRAP.hwTip+(WRAP.hwTop-WRAP.hwTip)*Math.pow(u,.85);};
+const topAt=x=>WRAP.top+.018*Math.sin(x*38+1)+.012*Math.sin(x*95)+.035*Math.pow(Math.abs(x)/WRAP.hwTop,2);
+const frontTop=x=>.30-.05*(x/WRAP.hwTop)+.008*Math.sin(x*70);   // dobra diagonal da folha da frente
+const inWrap=(x,y)=>y<WRAP.tip&&y>topAt(x)&&Math.abs(x)<hwAt(y);
+
+/* ---------- geometria: lírio ---------- */
+let L; // listas de partículas
+function lilyHead(n,R,tilt,G){
+  const ct=Math.cos(tilt),st=Math.sin(tilt);
+  const put=(x,y,g,b,k)=>{L.x.push(x*ct-y*st);L.y.push(x*st+y*ct);L.g.push(g);L.b.push(b);L.k.push(k);
+    L.fcx.push(G.fx);L.fcy.push(G.fy);L.h.push(1);L.w.push(G.white);L.tn.push(G.tone);L.dp.push(1);L.fid.push(G.fid);};
+  const nThroat=Math.floor(n*.05),nEach=Math.floor(Math.floor(n*.07)/6),nPist=Math.floor(n*.025);
+  const perSpot=Math.max(2,Math.floor(n*.03/30)),nSpot=30*perSpot;
+  const nTep=n-(nThroat+6*nEach+nPist+nSpot);
+  const tepal=(phi,len,Wd,inner,s,lat)=>{const dx=Math.cos(phi),dy=Math.sin(phi),px=-dy,py=dx;
+    let hw=Wd*Math.pow(Math.sin(Math.PI*Math.pow(clamp(s),.8)),.9)*(1-.2*s);
+    if(inner)hw*=1+.05*Math.sin(16*Math.PI*s);
+    const bend=(inner?.10:.14)*R*s*s,along=len*(s-.06*s*s*s),off=bend+lat*hw;
+    return[dx*along+px*off,dy*along+py*off];};
+  const par=j=>{const inner=j%2===1;return[-Math.PI/2+j*Math.PI/3,inner?.94*R:R,inner?.21*R:.16*R,inner];};
+  for(let i=0;i<nThroat;i++){const a=rand()*6.2832,r=.10*R*Math.sqrt(rand());put(r*Math.cos(a),r*Math.sin(a),.08*rand(),1,0);}
+  for(let j=0;j<6;j++){const phi=-Math.PI/2+j*Math.PI/3,dx=Math.cos(phi),dy=Math.sin(phi),px=-dy,py=dx,ls=(.55+.12*rand())*R;
+    const nf=Math.floor(nEach*.7),na=nEach-nf;
+    for(let i=0;i<nf;i++){const t=rand(),o=.05*R*Math.sin(Math.PI*t);put(dx*ls*t+px*o,dy*ls*t+py*o,.10+.10*t,.6,0);}
+    for(let i=0;i<na;i++){const o=uni(-.04*R,.04*R),a=randn()*.012*R;put(dx*ls+px*o+dx*a,dy*ls+py*o+dy*a,.97,1,2);}}
+  {const phi=-Math.PI/2+.25,dx=Math.cos(phi),dy=Math.sin(phi),px=-dy,py=dx,nfp=Math.floor(nPist*.85);
+   for(let i=0;i<nfp;i++){const t=rand(),o=-.04*R*Math.sin(Math.PI*t);put(dx*.8*R*t+px*o,dy*.8*R*t+py*o,.12+.1*t,.7,0);}
+   for(let i=0;i<nPist-nfp;i++){const lb=Math.floor(rand()*3)*2.0944+.4,rl=.025*R*rand();put(dx*.8*R+rl*Math.cos(lb),dy*.8*R+rl*Math.sin(lb),.6,1,0);}}
+  for(let j=0;j<6;j++){const[phi,len,Wd,inner]=par(j);
+    for(let c=0;c<5;c++){const[cx,cy]=tepal(phi,len,Wd,inner,uni(.15,.5),uni(-.55,.55));
+      for(let q=0;q<perSpot;q++)put(cx+randn()*.008*R,cy+randn()*.008*R,.95,.8,0);}}
+  const wts=[.15,.18,.15,.18,.15,.18],ws=wts.reduce((a,b)=>a+b),cnt=wts.map(w=>Math.floor(nTep*w/ws));
+  cnt[0]+=nTep-cnt.reduce((a,b)=>a+b);
+  for(let j=0;j<6;j++){const[phi,len,Wd,inner]=par(j);
+    for(let i=0;i<cnt[j];i++){const s=.06+.94*rand(),mode=rand();let lat=uni(-1,1);
+      const outline=mode<.18,vein=mode>.92;
+      if(outline)lat=Math.sign(lat)*(.93+.07*rand());if(vein)lat=randn()*.03;
+      const[x,y]=tepal(phi,len,Wd,inner,s,lat);
+      put(x,y,clamp(.06+.94*Math.pow(s,1.25)+.04*outline-.10*vein),1+.15*outline,0);}}
+}
+function buildBouquet(n,S){
+  L={x:[],y:[],g:[],b:[],k:[],fcx:[],fcy:[],h:[],w:[],tn:[],dp:[],fid:[]};
+  const nf=FLOWERS.length,nStem=Math.floor(Math.floor(n*.09)/nf),nLeaf=Math.floor(Math.floor(n*.07)/LEAVES.length),nBow=Math.floor(n*.03),nWrap=Math.floor(n*.18);
+  const nHeads=n-(nStem*nf+nLeaf*LEAVES.length+nBow+nWrap),w=FLOWERS.map(f=>f[2]*f[2]),ws=w.reduce((a,b)=>a+b);
+  const cnt=w.map(x=>Math.floor(nHeads*x/ws));cnt[0]+=nHeads-cnt.reduce((a,b)=>a+b);
+  const F={ph:[],dl:[],sd:[]};
+  for(let i=0;i<=nf;i++){F.ph.push(i<nf?uni(0,6.2832):0);F.dl.push(i<nf?uni(0,.35):0);F.sd.push(i%2?-1:1);}
+  const B=[0,BASE_Y*S];
+  const plain=(x,y,g,b,k,dp,fid)=>{L.x.push(x);L.y.push(y);L.g.push(g);L.b.push(b);L.k.push(k);L.fcx.push(0);L.fcy.push(0);
+    L.h.push(0);L.w.push(0);L.tn.push(0);L.dp.push(dp);L.fid.push(fid);};
+  FLOWERS.forEach((f,i)=>lilyHead(cnt[i],f[2]*S,f[3],{fx:f[0]*S,fy:f[1]*S,white:f[4]==='white'?1:0,
+    tone:{white:0,pink:.04,deep:.22}[f[4]],fid:i}));
+  // tone é lido de G.tone — ajusta o campo gravado
+  FLOWERS.forEach((f,i)=>{});
+  FLOWERS.forEach((f,i)=>{const P0=[f[0]*S,f[1]*S],C=[f[0]*S*.15,f[1]*S+(B[1]-f[1]*S)*.45];
+    for(let q=0;q<nStem;q++){let t,m,x,y,tr=0;
+      do{t=.12+.88*rand();m=1-t;x=m*m*P0[0]+2*m*t*C[0]+t*t*B[0]+randn()*.0025*S;y=m*m*P0[1]+2*m*t*C[1]+t*t*B[1]+randn()*.0025*S;}
+      while(inWrap(x/S,y/S)&&++tr<25);
+      plain(x,y,.2+.4*rand(),.45,1,1-t,i);}});
+  LEAVES.forEach(([lx,ly,side,len,wd,ang])=>{const a=ang*Math.PI/180,dx=side*Math.cos(a),dy=-Math.sin(a),px=-dy,py=dx,Ln=len*S,Wd=wd*S;
+    for(let q=0;q<nLeaf;q++){let s,x,y,tr=0;const edge=rand()<.35,lat=edge?(rand()<.5?-1:1)*(.92+.08*rand()):uni(-1,1);
+      do{s=rand();const off=lat*Wd*Math.pow(Math.sin(Math.PI*s),.8)+.15*Ln*s*s;
+        x=lx*S+dx*s*Ln+px*off;y=ly*S+dy*s*Ln+py*off;}while(inWrap(x/S,y/S)&&++tr<25);
+      plain(x,y,.15+.55*s+.2*rand(),1,1,.45+.2*s,nf);}});
+  const by=.385*S,nLoop=Math.floor(nBow*.34),nTail=Math.floor(nBow*.12);
+  for(const side of[-1,1]){
+    for(let q=0;q<nLoop;q++){const u=rand()*6.2832,fill=rand()<.75?1:rand(),ex=.05*S*Math.cos(u)*fill,ey=.026*S*Math.sin(u)*fill,rot=side*-.45;
+      plain(side*.05*S+ex*Math.cos(rot)-ey*Math.sin(rot),by+ex*Math.sin(rot)+ey*Math.cos(rot),.3+.4*rand(),1,3,.3,nf);}
+    for(let q=0;q<nTail;q++){const t=rand();
+      plain(side*(.012+.035*t)*S+.006*S*Math.sin(5*t)+randn()*.002*S,by+(.005+.075*t)*S+randn()*.002*S,.3+.4*rand(),1,3,.3,nf);}}
+  for(let q=0;q<nBow-2*(nLoop+nTail);q++){const a=rand()*6.2832,r=.012*S*Math.sqrt(rand());plain(r*Math.cos(a),by+r*Math.sin(a),.6,1.1,3,.3,nf);}
+  // ---- papel kraft: miolo + bordas + vincos ----
+  const nFill=Math.floor(nWrap*.68),nEdge=Math.floor(nWrap*.20),nCrease=nWrap-nFill-nEdge,hT=WRAP.hwTop;
+  for(let q=0;q<nFill;q++){let x,y;do{x=uni(-hT,hT);y=uni(WRAP.top-.03,WRAP.tip);}while(!inWrap(x,y));
+    const front=y>frontTop(x),fold=.5+.5*Math.sin(x*70+y*25);
+    plain(x*S,y*S,clamp(front?.42+.28*fold+.2*rand():.05+.28*fold+.2*rand()),front?1.3:1.0,4,.25,nf);}
+  for(let q=0;q<nEdge;q++){let x,y;const r=rand();
+    do{if(r<.35){y=uni(WRAP.top+.01,WRAP.tip);x=(rand()<.5?-1:1)*hwAt(y);}
+       else if(r<.65){x=uni(-hT,hT);y=topAt(x);}
+       else{x=uni(-hT,hT);y=frontTop(x);}}while(Math.abs(x)>hwAt(y)+.005||y>WRAP.tip);
+    plain(x*S+randn()*.002*S,y*S+randn()*.002*S,.8+.2*rand(),1.4,4,.25,nf);}
+  const cr=[-.8,-.45,-.12,.2,.55,.85];
+  for(let q=0;q<nCrease;q++){const y=uni(.27,WRAP.tip),x=cr[q%cr.length]*hwAt(y);
+    plain(x*S+randn()*.002*S,y*S,.85+.15*rand(),1.0,4,.25,nf);}
+  return F;
+}
+/* o 'tone' de cada lírio precisa ser gravado por partícula: refaz pelo tipo da flor */
+
+/* ---------- simulação ---------- */
+let BW,BH,S,s0,N,ND,OX,OY,T,img,cvM,cx,g1,g2,g1x,g2x,fxc,fxx,Fi;
+let X,Y,VX,VY,PX,PY,LX,LY,FX,FY,GG,BO,KD,HD,WH,TN,DP,FID,DLY,KV,BI,TP,TS,CR,CG,CB,PTX,PTY;
+let DR,DA,DO,DG,DI,dustLevel,time,spin,order,pulse,phase,phaseT,mouse,ripples,first,Fh,Fc,Fsn,Fsw;
+
+function init(){
+  const iw=innerWidth,ih=innerHeight,dpr=Math.min(devicePixelRatio||1,2);
+  BH=Math.round(Math.min(ih*dpr,CFG.MAX_ALTURA));BW=Math.round(BH*iw/ih);
+  S=Math.min(BH,BW*1.0);s0=S/720;OX=BW*.5;OY=BH*.5-.12*S;
+  cvM=document.getElementById('main');cvM.width=BW;cvM.height=BH;cx=cvM.getContext('2d');
+  for(const id of['g1','g2']){const c=document.getElementById(id),d=id==='g1'?4:12;c.width=Math.max(8,Math.round(BW/d));c.height=Math.max(8,Math.round(BH/d));}
+  g1=document.getElementById('g1');g2=document.getElementById('g2');g1x=g1.getContext('2d');g2x=g2.getContext('2d');
+  fxc=document.getElementById('fx');fxc.width=BW;fxc.height=BH;fxx=fxc.getContext('2d');
+  img=cx.createImageData(BW,BH);T=img.data;for(let i=3;i<T.length;i+=4)T[i]=255;
+  // estrelas de fundo
+  const st=document.getElementById('stars');st.width=iw;st.height=ih;const sx=st.getContext('2d');
+  for(let i=0;i<1100;i++){const v=40+Math.random()*160;sx.fillStyle=`rgb(${v},${v},${Math.min(255,v+30)})`;sx.fillRect(Math.random()*iw,Math.random()*ih,1,1);}
+  // partículas
+  N=innerWidth<700?Math.min(CFG.PARTICULAS,20000):CFG.PARTICULAS;ND=innerWidth<700?1000:CFG.POEIRA;
+  Fi=buildBouquet(N,S);N=L.x.length;
+  const nf=FLOWERS.length;
+  // tone/white por tipo (usa o id da flor)
+  const tn=[],wh=[];FLOWERS.forEach(f=>{tn.push({white:0,pink:.04,deep:.22}[f[4]]);wh.push(f[4]==='white'?1:0);});
+  LX=Float32Array.from(L.x);LY=Float32Array.from(L.y);FX=Float32Array.from(L.fcx);FY=Float32Array.from(L.fcy);
+  GG=Float32Array.from(L.g);BO=Float32Array.from(L.b);KD=Uint8Array.from(L.k);HD=Uint8Array.from(L.h);
+  DP=Float32Array.from(L.dp);FID=Uint8Array.from(L.fid);
+  WH=new Uint8Array(N);TN=new Float32Array(N);
+  for(let i=0;i<N;i++){const f=FID[i];if(f<nf&&HD[i]){WH[i]=wh[f];TN[i]=tn[f];}}
+  DLY=new Float32Array(N);KV=new Float32Array(N);BI=new Float32Array(N);TP=new Float32Array(N);TS=new Float32Array(N);
+  for(let i=0;i<N;i++){DLY[i]=clamp(rand()*.65+Fi.dl[FID[i]]);KV[i]=.8+.4*rand();BI[i]=.75+.25*rand();TP[i]=rand()*6.2832;TS[i]=1.5+3*rand();}
+  X=new Float32Array(N);Y=new Float32Array(N);VX=new Float32Array(N);VY=new Float32Array(N);PTX=null;PTY=null;
+  CR=new Float32Array(N);CG=new Float32Array(N);CB=new Float32Array(N);
+  Fh=new Float32Array(nf+1);Fc=new Float32Array(nf+1);Fsn=new Float32Array(nf+1);Fsw=new Float32Array(nf+1);
+  // nebulosa em órbita
+  const R=.40*S;DR=new Float32Array(ND);DA=new Float32Array(ND);DO=new Float32Array(ND);DG=new Float32Array(ND);DI=new Float32Array(ND);
+  for(let i=0;i<ND;i++){const arm=rand()<.5?0:1;DR[i]=R*.3*Math.exp(rand()*Math.log(6));
+    DA[i]=arm*Math.PI+1.8*Math.log(DR[i]/(.3*R)+.1)+randn()*.35;DO[i]=.42*Math.pow(R/DR[i],.8);DG[i]=.3+.7*rand();DI[i]=.25+.25*rand();}
+  dustLevel=0;time=0;spin=0;order=0;pulse=1;mouse=null;ripples=[];pal.dirty=true;
+  startBurst();
+}
+function startBurst(){
+  phase='burst';phaseT=0;PTX=null;
+  for(let i=0;i<N;i++){X[i]=OX+randn()*4*s0;Y[i]=OY+randn()*4*s0;
+    const a=rand()*6.2832,rays=.55+.45*Math.abs(Math.cos(7*a)),sp=(80+820*Math.pow(rand(),.55))*rays*s0;VX[i]=Math.cos(a)*sp;VY[i]=Math.sin(a)*sp;}
+}
+function setPhase(p){phase=p;phaseT=0;}
+function advance(){
+  if(phase==='burst'&&phaseT>=CFG.T_EXPLOSAO)setPhase('gather');
+  else if(phase==='gather'&&phaseT>=CFG.T_ORGANIZAR)setPhase('bloom');
+  else if(phase==='bloom'&&phaseT>=CFG.T_FLOR){setPhase('dissolve');
+    for(let i=0;i<N;i++){const dx=X[i]-OX,dy=Y[i]-OY,d=Math.hypot(dx,dy)+1e-3,f=(150+520*rand())*s0;VX[i]+=dx/d*f;VY[i]+=dy/d*f;}}
+  else if(phase==='dissolve'&&phaseT>=CFG.T_DISSOLVER)startBurst();
+}
+function organization(){
+  if(phase==='burst')return 0;if(phase==='gather')return smooth(phaseT/CFG.T_ORGANIZAR);
+  if(phase==='bloom')return 1;return 1-smooth(phaseT/(CFG.T_DISSOLVER*.8));
+}
+function shock(mx,my){
+  const Rb=420*s0;
+  for(let i=0;i<N;i++){const rx=X[i]-mx,ry=Y[i]-my,d=Math.hypot(rx,ry)+1;if(d<Rb){const f=Math.pow(1-d/Rb,1.3)*1100*s0;VX[i]+=rx/d*f;VY[i]+=ry/d*f;}}
+  ripples.push([mx,my,0]);
+}
+function recolor(){
+  const o=[0,0,0],st=pal.stops;
+  for(let i=0;i<N;i++){const k=KD[i],g=GG[i];
+    if(k===1)grad(FOLIAGE,g,o);
+    else if(k===2){o[0]=ANTHER[0];o[1]=ANTHER[1];o[2]=ANTHER[2];}
+    else if(k===4)grad(KRAFT,g,o);
+    else if(k===3){const m=.8+.4*g;o[0]=(RIBBON[0]*.55+st[1][0]*.45)*m;o[1]=(RIBBON[1]*.55+st[1][1]*.45)*m;o[2]=(RIBBON[2]*.55+st[1][2]*.45)*m;}
+    else if(WH[i])grad(WHITE,g,o);else grad(st,g+TN[i],o);
+    CR[i]=o[0];CG[i]=o[1];CB[i]=o[2];}
+  pal.dirty=false;
+}
+function update(dt){
+  dt=Math.min(dt,1/30);time+=dt;phaseT+=dt;advance();updPal(dt);
+  order=organization();spin+=dt*(.16+1.6*(1-order));
+  pulse=1+.035*Math.sin(time*2.2)+.010*Math.sin(time*5.3);
+  const nf=FLOWERS.length,stat=.55+.45*easeOut(order);
+  for(let f=0;f<=nf;f++){const ph=Fi.ph[f],oi=clamp((order-Fi.dl[f])/(1-Fi.dl[f])),
+    pu=1+.035*Math.sin(time*2.2+ph)+.010*Math.sin(time*5.3+ph*1.7);
+    Fh[f]=(.45+.55*easeOut(oi))*pu;const a=spin*Fi.sd[f]*.45;Fc[f]=Math.cos(a);Fsn[f]=Math.sin(a);Fsw[f]=6*s0*Math.sin(time*.8+ph);}
+  // rigidez conforme a fase
+  let bloomEase=0;if(phase==='bloom')bloomEase=smooth(phaseT/2);else if(phase==='dissolve')bloomEase=1;
+  const dissRamp=1-smooth(phaseT/(CFG.T_DISSOLVER*.45)),first=PTX===null;
+  if(first){PTX=new Float32Array(N);PTY=new Float32Array(N);}
+  const mx=mouse?mouse[0]:0,my=mouse?mouse[1]:0,Rm=150*s0,Rm2=Rm*Rm;
+  for(let i=0;i<N;i++){
+    const f=FID[i],dp=DP[i],sw=Fsw[f]*dp*dp,lx=LX[i],ly=LY[i];let tx,ty;
+    if(HD[i]){tx=FX[i]*stat+(lx*Fc[f]-ly*Fsn[f])*Fh[f]+sw;ty=FY[i]*stat+(lx*Fsn[f]+ly*Fc[f])*Fh[f];}
+    else{tx=lx*stat+sw;ty=ly*stat;}
+    tx+=OX;ty+=OY;
+    const vtx=first?0:(tx-PTX[i])/dt,vty=first?0:(ty-PTY[i])/dt;PTX[i]=tx;PTY[i]=ty;
+    let ramp;
+    if(phase==='burst')ramp=0;else if(phase==='gather')ramp=smooth((phaseT/CFG.T_ORGANIZAR-DLY[i]*.55)/.45);
+    else if(phase==='bloom')ramp=1;else ramp=dissRamp;
+    const k=30*(1+1.3*bloomEase)*ramp*KV[i],zeta=.55+.35*bloomEase,damp=2*zeta*Math.sqrt(k)+.7;
+    let ax=k*(tx-X[i])-damp*(VX[i]-vtx*ramp),ay=k*(ty-Y[i])-damp*(VY[i]-vty*ramp);
+    const rx=X[i]-OX,ry=Y[i]-OY,rd=Math.hypot(rx,ry)+1e-3,sl=160*s0*(1-ramp);ax+=-ry/rd*sl;ay+=rx/rd*sl;
+    if(mouse){const qx=X[i]-mx,qy=Y[i]-my,d2=qx*qx+qy*qy;if(d2<Rm2){const d=Math.sqrt(d2)+1e-3,ff=Math.pow(1-d/Rm,2)*5200*s0;ax+=qx/d*ff;ay+=qy/d*ff;}}
+    VX[i]+=ax*dt;VY[i]+=ay*dt;X[i]+=VX[i]*dt;Y[i]+=VY[i]*dt;}
+  for(let i=0;i<ND;i++)DA[i]+=DO[i]*dt;
+  dustLevel+=(order-dustLevel)*Math.min(1,dt*1.5);
+  for(const r of ripples)r[2]+=dt;ripples=ripples.filter(r=>r[2]<1.2);
+}
+
+/* ---------- desenho ---------- */
+function splat(x,y,r,g,b){
+  const x0=Math.floor(x),y0=Math.floor(y);if(x0<0||y0<0||x0>=BW-1||y0>=BH-1)return;
+  const fx=x-x0,fy=y-y0,w00=(1-fx)*(1-fy),w10=fx*(1-fy),w01=(1-fx)*fy,w11=fx*fy;let i=(y0*BW+x0)*4;
+  T[i]+=r*w00;T[i+1]+=g*w00;T[i+2]+=b*w00;i+=4;T[i]+=r*w10;T[i+1]+=g*w10;T[i+2]+=b*w10;
+  i+=BW*4-4;T[i]+=r*w01;T[i+1]+=g*w01;T[i+2]+=b*w01;i+=4;T[i]+=r*w11;T[i+1]+=g*w11;T[i+2]+=b*w11;
+}
+const aura=document.getElementById('aura'),nomeEl=document.getElementById('nome'),dica=document.getElementById('dica');
+function draw(){
+  const o=order,st=pal.stops;
+  if(pal.dirty)recolor();
+  // rastro dinâmico: longo no caos, curto com a flor formada (nitidez)
+  const alpha=CFG.RASTRO_CAOS+(CFG.RASTRO_FLOR-CFG.RASTRO_CAOS)*o,dec=1-alpha/255,cl=CFG.LIMPEZA;
+  for(let i=0;i<T.length;i+=4){T[i]=T[i]*dec-cl;T[i+1]=T[i+1]*dec-cl;T[i+2]=T[i+2]*dec-cl;}
+  const gain=(CFG.BRILHO_CAOS+(CFG.BRILHO_FLOR-CFG.BRILHO_CAOS)*o)*(alpha/255);
+  for(let i=0;i<N;i++){
+    const sp=Math.hypot(VX[i],VY[i]),boost=1+Math.min(sp/(900*s0),1)*.9,tw=.9+.1*Math.sin(time*TS[i]+TP[i]),
+      m=BI[i]*tw*boost*BO[i]*gain;splat(X[i],Y[i],CR[i]*m,CG[i]*m,CB[i]*m);}
+  if(dustLevel>.02){const tilt=-.22,ct=Math.cos(tilt),stt=Math.sin(tilt),sc=.4+.6*easeOut(dustLevel),c=[0,0,0];
+    for(let i=0;i<ND;i++){const rx=DR[i]*Math.cos(DA[i]),ry=DR[i]*Math.sin(DA[i])*.36;
+      grad(st,DG[i],c);const m=DI[i]*dustLevel*gain;
+      splat((rx*ct-ry*stt)*sc+OX,(rx*stt+ry*ct)*sc+OY,c[0]*m,c[1]*m,c[2]*m);}}
+  cx.putImageData(img,0,0);
+  // brilho suave (duas escalas), desfocado pela GPU via CSS
+  g1x.drawImage(cvM,0,0,g1.width,g1.height);g2x.drawImage(cvM,0,0,g2.width,g2.height);
+  // ondas de choque
+  fxx.clearRect(0,0,BW,BH);
+  for(const[x,y,age]of ripples){const a=Math.max(0,1-age/1.2);fxx.strokeStyle=`rgba(${st[1][0]|0},${st[1][1]|0},${st[1][2]|0},${a})`;
+    fxx.lineWidth=2;fxx.beginPath();fxx.arc(x,y,Math.max(2,age*650*s0),0,6.2832);fxx.stroke();}
+  // aura (brilho central) e nebulosa
+  const k=.26*(.35+.65*o)*pulse;
+  aura.style.background=`radial-gradient(ellipse at 50% ${(OY/BH*100).toFixed(1)}%,rgba(${st[1][0]|0},${st[1][1]|0},${st[1][2]|0},${k.toFixed(3)}) 0%,rgba(${st[2][0]|0},${st[2][1]|0},${st[2][2]|0},${(k*.35).toFixed(3)}) 35%,transparent 62%)`;
+  // texto
+  const a=smooth((o-.55)/.45);
+  if(CFG.NOME){nomeEl.style.opacity=a;const c=st[0].map(v=>(v*.5+127)|0);
+    nomeEl.style.color=`rgb(${c})`;nomeEl.style.textShadow=`0 0 16px rgb(${st[1].map(v=>v|0)}),0 0 38px rgb(${st[2].map(v=>v|0)})`;}
+  dica.style.opacity=time>14?0:1;
+}
+function setNome(){document.getElementById('nome').textContent=CFG.NOME;}
+
+/* ---------- entrada e loop ---------- */
+let last=performance.now(),lastTap=0;
+function pos(e){return[e.clientX/innerWidth*BW,e.clientY/innerHeight*BH];}
+addEventListener('pointermove',e=>{mouse=pos(e);});
+addEventListener('pointerleave',()=>{mouse=null;});
+addEventListener('pointerup',e=>{if(e.pointerType!=='mouse')mouse=null;});
+addEventListener('pointerdown',e=>{const p=pos(e);mouse=p;shock(p[0],p[1]);const n=performance.now();if(n-lastTap<350)nextPal();lastTap=n;});
+addEventListener('keydown',e=>{if(e.code==='Space'){e.preventDefault();nextPal();}else if(e.key==='r'||e.key==='R')startBurst();
+  else if(e.key==='f'||e.key==='F'){document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen&&document.documentElement.requestFullscreen();}});
+let rz;addEventListener('resize',()=>{clearTimeout(rz);rz=setTimeout(init,250);});
+function frame(now){const dt=(now-last)/1000;last=now;update(dt);draw();requestAnimationFrame(frame);}
+setNome();init();requestAnimationFrame(frame);
+</script>
+</body>
+</html>
